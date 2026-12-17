@@ -76,6 +76,25 @@ fun isPackageInstalled(context: Context, packageName: String): Boolean {
     }.getOrDefault(false)
 }
 
+fun getInstalledVersion(context: Context, packageName: String): String? {
+    return runCatching {
+        context.packageManager.getPackageInfo(packageName, 0).versionName
+    }.getOrNull()
+}
+
+fun isNewerVersion(remote: String, local: String): Boolean {
+    val rParts = remote.split(".").map { it.toIntOrNull() ?: 0 }
+    val lParts = local.split(".").map { it.toIntOrNull() ?: 0 }
+    val maxLen = maxOf(rParts.size, lParts.size)
+    for (i in 0 until maxLen) {
+        val r = rParts.getOrElse(i) { 0 }
+        val l = lParts.getOrElse(i) { 0 }
+        if (r > l) return true
+        if (r < l) return false
+    }
+    return false
+}
+
 // repo.json 다운로드 & 파싱
 suspend fun fetchRepo(repoUrl: String): Result<HanayoRepo> = withContext(Dispatchers.IO) {
     runCatching {
@@ -184,22 +203,23 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HanayoApp() {
-    val context = LocalContext.current
+    val appContext = LocalContext.current
     val scope = rememberCoroutineScope()
     var selectedTab by remember { mutableIntStateOf(0) }
     var kotoriStatus by remember { mutableStateOf("Checking Kotori...") }
     var isConnected by remember { mutableStateOf(false) }
 
-    var repoUrls by remember { mutableStateOf(loadSavedRepoUrls(context)) }
+    var repoUrls by remember { mutableStateOf(loadSavedRepoUrls(appContext)) }
     var repos by remember { mutableStateOf<List<HanayoRepo>>(emptyList()) }
     var installedMap by remember { mutableStateOf(emptyMap<String, Boolean>()) }
     var statusMessage by remember { mutableStateOf("") }
     var workingId by remember { mutableStateOf<String?>(null) }
 
-    fun refreshInstalled(packages: List<HanayoPackage>) {
-        installedMap = packages.associate { it.id to isPackageInstalled(context, it.id) }
-    }
+    var installedVersions by remember { mutableStateOf(emptyMap<String, String?>()) }
 
+    fun refreshInstalled(packages: List<HanayoPackage>) {
+        installedVersions = packages.associate { it.id to getInstalledVersion(appContext, it.id) }
+    }
     // 앱 켜질 때: 데몬 ping + 저장된 레포(기본 Blshu/kotori-repo 포함) 자동 로드
     LaunchedEffect(Unit) {
         val pingRes = KotoriApi.ping(retries = 2)
@@ -302,7 +322,7 @@ fun HanayoApp() {
                                 onSuccess = { repo ->
                                     val newUrls = (repoUrls + repo.url).distinct()
                                     repoUrls = newUrls
-                                    saveRepoUrls(context, newUrls)
+                                    saveRepoUrls(appContext, newUrls)
 
                                     val updatedRepos = repos.filterNot { it.url == repo.url } + repo
                                     repos = updatedRepos
@@ -318,7 +338,7 @@ fun HanayoApp() {
                     onRemoveRepo = { repo ->
                         val newUrls = repoUrls.filterNot { it == repo.url }
                         repoUrls = newUrls
-                        saveRepoUrls(context, newUrls)
+                        saveRepoUrls(appContext, newUrls)
 
                         val updatedRepos = repos.filterNot { it.url == repo.url }
                         repos = updatedRepos
@@ -328,13 +348,13 @@ fun HanayoApp() {
                 )
                 2 -> PackagesScreen(
                     packages = allPackages,
-                    installedMap = installedMap,
+                    installedVersions = installedVersions,
                     workingId = workingId,
                     onGetClick = { pkg ->
                         scope.launch {
                             workingId = pkg.id
                             statusMessage = "Installing ${pkg.name}..."
-                            statusMessage = downloadAndInstall(context, pkg)
+                            statusMessage = downloadAndInstall(appContext, pkg)
                             refreshInstalled(allPackages)
                             workingId = null
                         }
@@ -434,7 +454,7 @@ fun SourcesScreen(
 @Composable
 fun PackagesScreen(
     packages: List<HanayoPackage>,
-    installedMap: Map<String, Boolean>,
+    installedVersions: Map<String, String?>,
     workingId: String?,
     onGetClick: (HanayoPackage) -> Unit,
     onRemoveClick: (HanayoPackage) -> Unit
@@ -446,41 +466,79 @@ fun PackagesScreen(
         return
     }
 
+    val context = LocalContext.current
+
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         items(packages, key = { it.id }) { pkg ->
-            val isInstalled = installedMap[pkg.id] == true
+            val installedVer = installedVersions[pkg.id]
+            val hasUpdate = installedVer != null && isNewerVersion(pkg.version, installedVer)
             val isWorking = workingId == pkg.id
+
             Card(modifier = Modifier.fillMaxWidth()) {
                 Row(
-                    modifier = Modifier.padding(16.dp).fillMaxWidth(),
+                    modifier = Modifier
+                        .padding(16.dp)
+                        .fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(pkg.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Text("${pkg.id} • v${pkg.version}", style = MaterialTheme.typography.labelSmall)
-                        Text(pkg.description, style = MaterialTheme.typography.bodySmall)
-                    }
-                    if (isInstalled) {
-                        OutlinedButton(
-                            enabled = workingId == null,
-                            onClick = { onRemoveClick(pkg) }
-                        ) {
-                            Text(if (isWorking) "..." else "REMOVE")
+                    // 👇 이 Column(패키지 이름·버전·설명)이 빠져 있어서 버튼만 왼쪽에 뜬 거야!
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = pkg.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "${pkg.id} • v${pkg.version}",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                        if (installedVer != null) {
+                            Text(
+                                text = "Installed: v$installedVer",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
-                    } else {
-                        Button(
-                            enabled = workingId == null,
-                            onClick = { onGetClick(pkg) }
-                        ) {
-                            Text(if (isWorking) "..." else "GET")
+                        Text(
+                            text = pkg.description,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+
+                    // 오른쪽 버튼 (GET / UPDATE / REMOVE)
+                    when {
+                        installedVer == null -> {
+                            Button(
+                                enabled = workingId == null,
+                                onClick = { onGetClick(pkg) }
+                            ) {
+                                Text(if (isWorking) "..." else "GET")
+                            }
+                        }
+                        hasUpdate -> {
+                            Button(
+                                enabled = workingId == null,
+                                onClick = { onGetClick(pkg) }
+                            ) {
+                                Text(if (isWorking) "..." else "UPDATE")
+                            }
+                        }
+                        else -> {
+                            OutlinedButton(
+                                enabled = workingId == null,
+                                onClick = { onRemoveClick(pkg) }
+                            ) {
+                                Text(if (isWorking) "..." else "REMOVE")
+                            }
                         }
                     }
                 }
             }
+
         }
     }
 }
